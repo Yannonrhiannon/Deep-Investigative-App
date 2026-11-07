@@ -1,0 +1,19 @@
+{
+  "entities": {
+    "ResearchNote": {
+      "path": "users/{userId}/research_notes/{noteId}",
+      "description": "Encrypted research notes belonging to authenticated investigative journalists.",
+      "fields": {
+        "id": { "type": "string", "description": "Document UUID" },
+        "userId": { "type": "string", "description": "Owner Google Auth UID" },
+        "projectId": { "type": "string", "description": "Parent investigative probe ID" },
+        "title": { "type": "string", "description": "Encrypted note title" },
+        "content": { "type": "string", "description": "Encrypted research note content" },
+        "tags": { "type": "list", "description": "Associated topic tags" },
+        "isEncrypted": { "type": "boolean", "description": "Flag indicating AES-256-GCM encryption" },
+        "createdAt": { "type": "timestamp", "description": "Creation timestamp" },
+        "updatedAt": { "type": "timestamp", "description": "Last update timestamp" }
+      }
+    }
+  }
+}

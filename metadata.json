@@ -1,0 +1,6 @@
+{
+  "name": "Veritas",
+  "description": "Secure investigative journalism assistant with encrypted vault, whistleblower protection, and end-to-end communication security.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
