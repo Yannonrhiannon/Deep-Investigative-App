@@ -124,3 +124,57 @@ data class PrePublicationAudit(
   val legalCouncilCleared: Boolean,
   val auditNotes: String
 )
+
+enum class EntityNodeType(val label: String) {
+  SHELL_COMPANY("Shell Company"),
+  OFFICIAL("Public Official"),
+  BANK_ACCOUNT("Offshore Account"),
+  AGENCY("Government Body"),
+  NOMINEE("Nominee Director")
+}
+
+data class NetworkEntity(
+  val id: String,
+  val caseId: String,
+  val name: String,
+  val type: EntityNodeType,
+  val jurisdiction: String,
+  val notes: String
+)
+
+data class EntityRelation(
+  val id: String,
+  val caseId: String,
+  val fromId: String,
+  val toId: String,
+  val relationType: String,
+  val transactionAmount: String? = null
+)
+
+
+enum class EntityNodeType(val label: String) {
+  SHELL_COMPANY("Shell Company"),
+  OFFICIAL("Public Official"),
+  BANK_ACCOUNT("Offshore Account"),
+  AGENCY("Government Body"),
+  NOMINEE("Nominee Director")
+}
+
+data class NetworkEntity(
+  val id: String,
+  val caseId: String,
+  val name: String,
+  val type: EntityNodeType,
+  val jurisdiction: String,
+  val notes: String
+)
+
+data class EntityRelation(
+  val id: String,
+  val caseId: String,
+  val fromId: String,
+  val toId: String,
+  val relationType: String,
+  val transactionAmount: String? = null
+)
+

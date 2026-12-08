@@ -1,10 +1,10 @@
 package com.example
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -88,7 +88,7 @@ enum class AppTab(val label: String, val selectedIcon: ImageVector, val unselect
   )
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
   private lateinit var securityState: VaultSecurityState
   private lateinit var storageManager: SecureStorageManager
   private lateinit var repository: VeritasRepository

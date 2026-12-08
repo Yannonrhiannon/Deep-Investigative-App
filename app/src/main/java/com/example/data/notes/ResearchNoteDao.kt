@@ -16,6 +16,9 @@ interface ResearchNoteDao {
   @Query("SELECT * FROM research_notes WHERE projectId = :projectId AND syncStatus != 'DELETED' ORDER BY updatedAt DESC")
   fun observeNotesByProject(projectId: String): Flow<List<ResearchNoteEntity>>
 
+  @Query("SELECT COUNT(*) FROM research_notes WHERE projectId = :projectId AND syncStatus != 'DELETED'")
+  suspend fun countNotesByProject(projectId: String): Int
+
   @Query("SELECT * FROM research_notes WHERE id = :noteId LIMIT 1")
   suspend fun getNoteById(noteId: String): ResearchNoteEntity?
 

@@ -107,15 +107,17 @@ class AuthManager(private val context: Context) {
    * Signs out of Firebase Auth and clears Credential Manager session state.
    */
   fun signOut(scope: CoroutineScope, onComplete: () -> Unit = {}) {
-    auth.signOut()
-    _currentUser.value = null
     scope.launch {
-      try {
-        credentialManager.clearCredentialState(ClearCredentialStateRequest())
-      } catch (e: Exception) {
-        Log.e(TAG, "Failed clearing credential state", e)
-      } finally {
-        onComplete()
+      kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+        try {
+          credentialManager.clearCredentialState(ClearCredentialStateRequest())
+        } catch (e: Exception) {
+          Log.e(TAG, "Failed clearing credential state", e)
+        } finally {
+          auth.signOut()
+          _currentUser.value = null
+          onComplete()
+        }
       }
     }
   }

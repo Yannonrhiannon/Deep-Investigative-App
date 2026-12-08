@@ -68,9 +68,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.CloudSync
 import com.example.ai.FactCheckService
 import com.example.ai.FactCheckUiState
 import com.example.ai.FactCheckVerdict
+import com.example.auth.AuthManager
 import com.example.crypto.VaultSecurityState
 import com.example.data.notes.DecryptedResearchNote
 import com.example.data.notes.ResearchNotesSyncRepository
@@ -98,19 +100,34 @@ fun ResearchNotesFactCheckScreen(
   val coroutineScope = rememberCoroutineScope()
   val masterKey = securityState.getActiveMasterKey()
 
+  val authManager = remember { AuthManager(context) }
+  val currentUser by authManager.currentUser.collectAsState()
   val repository = remember { ResearchNotesSyncRepository.create(context) }
   val factCheckService = remember { FactCheckService() }
+  var syncStatusBanner by remember { mutableStateOf<String?>(null) }
 
   // Initial seed note in Room if empty
   LaunchedEffect(masterKey) {
     if (masterKey != null) {
-      repository.saveEncryptedNote(
+      repository.ensureInitialSeedNote(
         projectId = "probe-offshore",
         title = "Waterfront Tender & Wire Routing Memo",
         content = "Confidential whistleblower report asserts that Mayor Vance personally approved a $2.45M payment to Blue Harbor Investments without commission tender review. Escrow records show funds were routed through Zurich correspondent account #90412. The public works department claimed PFAS test levels at Riverbend station were completely normal and zero contaminants exceeded federal limits.",
         tags = listOf("Corruption", "Wire-Transfer", "PFAS"),
         masterKey = masterKey
       )
+    }
+  }
+
+  // Real-time Firestore cloud notes sync when authenticated
+  LaunchedEffect(currentUser?.uid, masterKey) {
+    val uid = currentUser?.uid
+    if (!uid.isNullOrBlank() && masterKey != null) {
+      repository.observeCloudNotes("probe-offshore", uid).collect { result ->
+        result.onFailure { err ->
+          syncStatusBanner = "Cloud listener: ${err.localizedMessage ?: "offline"}"
+        }
+      }
     }
   }
 
@@ -168,10 +185,32 @@ fun ResearchNotesFactCheckScreen(
                 letterSpacing = 1.sp
               )
               Text(
-                text = "Notes are stored as AES-256-GCM ciphertext in SQLite",
+                text = syncStatusBanner
+                  ?: if (currentUser != null) "AES-256-GCM SQLite + Firestore Cloud Sync Active"
+                  else "Notes stored as AES-256-GCM ciphertext in SQLite",
                 fontSize = 11.sp,
                 color = NoirTextSecondary
               )
+            }
+          }
+
+          if (currentUser != null) {
+            IconButton(
+              onClick = {
+                val uid = currentUser?.uid
+                if (!uid.isNullOrBlank()) {
+                  coroutineScope.launch {
+                    val res = repository.syncPendingAndPullFromCloud("probe-offshore", uid)
+                    syncStatusBanner = res.fold(
+                      onSuccess = { "Synced ${it.uploadedCount} up, ${it.pulledCount} pulled" },
+                      onFailure = { "Sync error: ${it.localizedMessage}" }
+                    )
+                  }
+                }
+              },
+              modifier = Modifier.size(36.dp).testTag("sync_encrypted_notes_button")
+            ) {
+              Icon(Icons.Default.CloudSync, contentDescription = "Sync Encrypted Notes", tint = ShieldGreen)
             }
           }
 
@@ -441,7 +480,8 @@ fun ResearchNotesFactCheckScreen(
               title = title,
               content = content,
               tags = tags,
-              masterKey = masterKey
+              masterKey = masterKey,
+              userId = currentUser?.uid
             )
           }
         }

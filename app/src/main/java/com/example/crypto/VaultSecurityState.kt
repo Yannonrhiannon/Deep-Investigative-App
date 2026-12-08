@@ -2,19 +2,19 @@ package com.example.crypto
 
 import android.content.Context
 import android.content.SharedPreferences
-
 import java.security.KeyPair
 import java.security.PrivateKey
 import java.security.PublicKey
-import java.util.Arrays
 import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Manages the in-memory master encryption key and security perimeter.
- * The master key is derived upon PIN entry and is never persisted to disk in cleartext.
+ * Manages the in-memory master encryption key, hardware biometric unlock, and security perimeter.
+ * The master key is derived upon PIN entry or unwrapped via hardware KeyStore biometric authentication,
+ * and is never persisted to disk in cleartext.
  */
 class VaultSecurityState(private val context: Context) {
   private val prefs: SharedPreferences =
@@ -30,6 +30,8 @@ class VaultSecurityState(private val context: Context) {
   val isDecoyActive: StateFlow<Boolean> = _isDecoyActive.asStateFlow()
 
   private var activeMasterKey: SecretKey? = null
+  val activeKey: SecretKey? get() = activeMasterKey
+
   private var journalistKeyPair: KeyPair? = null
 
   var onPanicWipeTriggered: (() -> Unit)? = null
@@ -39,6 +41,9 @@ class VaultSecurityState(private val context: Context) {
     private const val KEY_VERIFICATION_CHECK = "vault_verification_token"
     private const val KEY_JOURNALIST_PUB = "journalist_rsa_public"
     private const val KEY_JOURNALIST_PRIV_ENC = "journalist_rsa_private_enc"
+    private const val KEY_BIO_ENC_MASTER = "vault_bio_enc_master"
+    private const val KEY_BIO_IV = "vault_bio_iv"
+    private const val KEY_BIO_ENABLED = "vault_bio_enabled"
     private const val VERIFICATION_SENTINEL = "VERITAS_INTEGRITY_VERIFIED_AUTHENTIC_2026"
     const val DEFAULT_AUTO_LOCK_SECONDS = 180L
   }
@@ -55,6 +60,40 @@ class VaultSecurityState(private val context: Context) {
     val pub = journalistKeyPair?.public ?: return "UNKNOWN-KEY"
     val hash = CryptoEngine.computeSha256(pub.encoded)
     return CryptoEngine.formatFingerprint(hash)
+  }
+
+  fun isBiometricHardwareAvailable(): Boolean {
+    return BiometricAuthManager.isBiometricHardwareAvailable(context)
+  }
+
+  fun isBiometricEnrolled(): Boolean {
+    return prefs.contains(KEY_BIO_ENC_MASTER) && prefs.contains(KEY_BIO_IV)
+  }
+
+  fun isBiometricEnabled(): Boolean {
+    return isBiometricEnrolled() && prefs.getBoolean(KEY_BIO_ENABLED, true)
+  }
+
+  fun setBiometricEnabled(enabled: Boolean) {
+    prefs.edit().putBoolean(KEY_BIO_ENABLED, enabled).apply()
+  }
+
+  /**
+   * Encrypts the derived master key with hardware-backed Android KeyStore AES-GCM
+   * so it can be unwrapped on future biometric prompts.
+   */
+  fun enableBiometricUnlock(masterKey: SecretKey): Boolean {
+    return try {
+      val (encBase64, ivBase64) = BiometricAuthManager.encryptMasterKeyWithHardware(masterKey.encoded)
+      prefs.edit()
+        .putString(KEY_BIO_ENC_MASTER, encBase64)
+        .putString(KEY_BIO_IV, ivBase64)
+        .putBoolean(KEY_BIO_ENABLED, true)
+        .apply()
+      true
+    } catch (_: Exception) {
+      false
+    }
   }
 
   /**
@@ -82,6 +121,11 @@ class VaultSecurityState(private val context: Context) {
       .putString(KEY_JOURNALIST_PRIV_ENC, encryptedPriv)
       .apply()
 
+    // If hardware biometrics are present, enroll master key automatically
+    if (isBiometricHardwareAvailable()) {
+      enableBiometricUnlock(masterKey)
+    }
+
     activeMasterKey = masterKey
     journalistKeyPair = rsaPair
     _isSetup.value = true
@@ -106,6 +150,12 @@ class VaultSecurityState(private val context: Context) {
       if (decryptedSentinel == VERIFICATION_SENTINEL) {
         activeMasterKey = testKey
         loadJournalistKeyPair(testKey)
+
+        // Ensure biometric key is synced if enabled
+        if (isBiometricHardwareAvailable() && !isBiometricEnrolled()) {
+          enableBiometricUnlock(testKey)
+        }
+
         _isUnlocked.value = true
         _isDecoyActive.value = false
         return true
@@ -114,6 +164,34 @@ class VaultSecurityState(private val context: Context) {
       // Incorrect PIN causes decryption or authentication failure
     }
     return false
+  }
+
+  /**
+   * Unwraps the vault master key using the hardware-backed biometric cipher.
+   */
+  fun unlockWithBiometrics(): Boolean {
+    if (!isBiometricEnabled()) return false
+    val encBase64 = prefs.getString(KEY_BIO_ENC_MASTER, null) ?: return false
+    val ivBase64 = prefs.getString(KEY_BIO_IV, null) ?: return false
+    val encryptedSentinel = prefs.getString(KEY_VERIFICATION_CHECK, null) ?: return false
+
+    return try {
+      val rawKeyBytes = BiometricAuthManager.decryptMasterKeyWithHardware(encBase64, ivBase64) ?: return false
+      val masterKey = SecretKeySpec(rawKeyBytes, "AES")
+
+      val decryptedSentinel = CryptoEngine.decryptStringFromBase64(encryptedSentinel, masterKey)
+      if (decryptedSentinel == VERIFICATION_SENTINEL) {
+        activeMasterKey = masterKey
+        loadJournalistKeyPair(masterKey)
+        _isUnlocked.value = true
+        _isDecoyActive.value = false
+        true
+      } else {
+        false
+      }
+    } catch (_: Exception) {
+      false
+    }
   }
 
   private fun loadJournalistKeyPair(masterKey: SecretKey) {
@@ -151,12 +229,13 @@ class VaultSecurityState(private val context: Context) {
   }
 
   /**
-   * Emergency Panic Wipe: Destroys all stored credentials and cryptographic keys.
+   * Emergency Panic Wipe: Destroys all stored credentials, biometric hardware keys, and data.
    */
   fun executePanicWipe() {
     activeMasterKey = null
     journalistKeyPair = null
     _isUnlocked.value = false
+    BiometricAuthManager.purgeHardwareKey()
     prefs.edit().clear().apply()
     _isSetup.value = false
     onPanicWipeTriggered?.invoke()

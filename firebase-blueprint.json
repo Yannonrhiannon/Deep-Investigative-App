@@ -1,19 +1,99 @@
 {
   "entities": {
     "ResearchNote": {
-      "path": "users/{userId}/research_notes/{noteId}",
-      "description": "Encrypted research notes belonging to authenticated investigative journalists.",
-      "fields": {
-        "id": { "type": "string", "description": "Document UUID" },
-        "userId": { "type": "string", "description": "Owner Google Auth UID" },
-        "projectId": { "type": "string", "description": "Parent investigative probe ID" },
-        "title": { "type": "string", "description": "Encrypted note title" },
-        "content": { "type": "string", "description": "Encrypted research note content" },
-        "tags": { "type": "list", "description": "Associated topic tags" },
-        "isEncrypted": { "type": "boolean", "description": "Flag indicating AES-256-GCM encryption" },
-        "createdAt": { "type": "timestamp", "description": "Creation timestamp" },
-        "updatedAt": { "type": "timestamp", "description": "Last update timestamp" }
-      }
+      "title": "ResearchNote",
+      "description": "AES-256-GCM encrypted investigative research note belonging to an authenticated journalist.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Google Auth UID"
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Parent investigative probe ID"
+        },
+        "title": {
+          "type": "string",
+          "description": "AES-256-GCM Base64 encrypted note headline"
+        },
+        "content": {
+          "type": "string",
+          "description": "AES-256-GCM Base64 encrypted note body"
+        },
+        "tags": {
+          "type": "array",
+          "description": "Bounded list of AES-256-GCM encrypted tag strings (max 20)"
+        },
+        "encrypted": {
+          "type": "boolean",
+          "description": "Zero-knowledge encryption indicator"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp written via FieldValue.serverTimestamp()"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp written via FieldValue.serverTimestamp()"
+        }
+      },
+      "required": ["userId", "projectId", "title", "content", "tags", "encrypted", "createdAt", "updatedAt"]
+    },
+    "VaultBackup": {
+      "title": "VaultBackup",
+      "description": "Zero-knowledge AES-256-GCM encrypted backup blob for investigative vault records.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Google Auth UID"
+        },
+        "recordType": {
+          "type": "string",
+          "enum": ["CASE", "DOCUMENT", "SOURCE", "DISPATCH", "FOIA", "TIMELINE", "AUDIT", "NETWORK_NODE", "NETWORK_EDGE"],
+          "description": "Investigative entity category"
+        },
+        "encryptedPayload": {
+          "type": "string",
+          "description": "AES-256-GCM Base64 ciphertext of serialized record JSON"
+        },
+        "encryptedBlob": {
+          "type": "string",
+          "description": "Optional AES-256-GCM Base64 ciphertext of underlying document text payload"
+        },
+        "checksumSha256": {
+          "type": "string",
+          "description": "SHA-256 integrity hash of the record"
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "description": "Backup schema version"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp written via FieldValue.serverTimestamp()"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp written via FieldValue.serverTimestamp()"
+        }
+      },
+      "required": ["userId", "recordType", "encryptedPayload", "checksumSha256", "schemaVersion", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/research_notes/{noteId}": {
+      "schema": { "$ref": "#/entities/ResearchNote" },
+      "description": "Per-user encrypted investigative research notes subcollection"
+    },
+    "/users/{userId}/vault_backups/{recordId}": {
+      "schema": { "$ref": "#/entities/VaultBackup" },
+      "description": "Per-user zero-knowledge encrypted SQLite and evidence backup blobs"
     }
   }
 }

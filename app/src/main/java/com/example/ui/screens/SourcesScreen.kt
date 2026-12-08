@@ -1,6 +1,14 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +42,8 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -51,12 +61,17 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,9 +82,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.audio.EncryptedAudioRecorder
+import com.example.audio.EncryptedAudioRecorder
 import com.example.audio.EncryptedVoiceMemo
 import com.example.audio.InterviewAnalysisResult
 import com.example.audio.InterviewAudioService
+import com.example.audio.RecordedAudioPayload
+import com.example.audio.RecordedAudioPayload
 import com.example.crypto.SecureStorageManager
 import com.example.crypto.VaultSecurityState
 import com.example.data.SensitivityLevel
@@ -98,6 +117,8 @@ fun SourcesScreen(
   storageManager: SecureStorageManager? = null,
   modifier: Modifier = Modifier
 ) {
+  val context = LocalContext.current
+  val effectiveStorageManager = storageManager ?: remember { SecureStorageManager(context) }
   val sources by repository.sources.collectAsState()
   var showAddDialog by remember { mutableStateOf(false) }
   var burnTargetSource by remember { mutableStateOf<WhistleblowerSource?>(null) }
@@ -179,7 +200,7 @@ fun SourcesScreen(
               )
             }
             Text(
-              text = "GEMINI 3.8 FLASH",
+              text = "GEMINI 4 HYDROGEN",
               fontSize = 9.sp,
               fontFamily = FontFamily.Monospace,
               color = InvestigativeGold
@@ -244,7 +265,7 @@ fun SourcesScreen(
       source = src,
       allSources = sources,
       securityState = securityState,
-      storageManager = storageManager ?: remember { SecureStorageManager(LocalContext.current) },
+      storageManager = effectiveStorageManager,
       onDismiss = { debriefTargetSource = null }
     )
   }
@@ -438,6 +459,7 @@ fun InterviewDebriefDialog(
   val context = LocalContext.current
   val coroutineScope = rememberCoroutineScope()
   val audioService = remember { InterviewAudioService(storageManager) }
+  val audioRecorder = remember { EncryptedAudioRecorder(context) }
 
   var selectedSource by remember { mutableStateOf(source) }
   var interviewTitle by remember { mutableStateOf("Debrief: ${source.codeName} Procurement Disclosures") }
@@ -450,10 +472,50 @@ fun InterviewDebriefDialog(
   var contextNotes by remember { mutableStateOf("Ghost procurement investigation & municipal kickbacks") }
   var encryptToVault by remember { mutableStateOf(true) }
 
+  var isRecording by remember { mutableStateOf(false) }
+  var recordingSeconds by remember { mutableIntStateOf(0) }
+  var recordedAudio by remember { mutableStateOf<RecordedAudioPayload?>(null) }
+
   var isAnalyzing by remember { mutableStateOf(false) }
   var analysisResult by remember { mutableStateOf<InterviewAnalysisResult?>(null) }
   var vaultedMemoInfo by remember { mutableStateOf<EncryptedVoiceMemo?>(null) }
   var errorMessage by remember { mutableStateOf<String?>(null) }
+
+  val startLiveRecording = {
+    try {
+      errorMessage = null
+      recordedAudio = null
+      recordingSeconds = 0
+      audioRecorder.startRecording()
+      isRecording = true
+    } catch (e: Exception) {
+      isRecording = false
+      errorMessage = "Microphone error: ${e.localizedMessage ?: "Unable to start recording"}"
+    }
+  }
+
+  val permissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission()
+  ) { granted ->
+    if (granted) {
+      startLiveRecording()
+    } else {
+      errorMessage = "Microphone permission is required for live voice capture."
+    }
+  }
+
+  LaunchedEffect(isRecording) {
+    while (isRecording) {
+      delay(1000L)
+      recordingSeconds++
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      audioRecorder.cancelAndShred()
+    }
+  }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -487,6 +549,101 @@ fun InterviewDebriefDialog(
           singleLine = true,
           modifier = Modifier.fillMaxWidth().testTag("interview_title_input")
         )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Live Microphone Capture Strip (AES-256-GCM In-Memory + Temp File Shredding)
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          colors = CardDefaults.cardColors(containerColor = NoirSurfaceElevated),
+          shape = RoundedCornerShape(8.dp),
+          border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (isRecording) BurnRed else if (recordedAudio != null) ShieldGreen else CryptCyan.copy(alpha = 0.4f)
+          )
+        ) {
+          Column(modifier = Modifier.padding(10.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = when {
+                    isRecording -> "RECORDING VOICE MEMO (${"%02d:%02d".format(recordingSeconds / 60, recordingSeconds % 60)})"
+                    recordedAudio != null -> "AAC AUDIO CAPTURED (${recordedAudio!!.durationSeconds}s • ${recordedAudio!!.bytes.size / 1024} KB)"
+                    else -> "LIVE MICROPHONE CAPTURE"
+                  },
+                  fontSize = 10.sp,
+                  fontFamily = FontFamily.Monospace,
+                  fontWeight = FontWeight.Bold,
+                  color = when {
+                    isRecording -> BurnRed
+                    recordedAudio != null -> ShieldGreen
+                    else -> CryptCyan
+                  }
+                )
+                Text(
+                  text = if (isRecording) "Temp file shredded immediately on stop." else "Multimodal Gemini audio transcription & forensics.",
+                  fontSize = 10.sp,
+                  color = NoirTextMuted
+                )
+              }
+
+              Button(
+                onClick = {
+                  if (isRecording) {
+                    try {
+                      recordedAudio = audioRecorder.stopAndReadBytes()
+                      isRecording = false
+                    } catch (e: Exception) {
+                      isRecording = false
+                      errorMessage = e.localizedMessage ?: "Audio capture error"
+                    }
+                  } else {
+                    val hasPerm = ContextCompat.checkSelfPermission(
+                      context,
+                      Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasPerm) {
+                      startLiveRecording()
+                    } else {
+                      permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                  }
+                },
+                colors = ButtonDefaults.buttonColors(
+                  containerColor = if (isRecording) BurnRed else CryptCyan.copy(alpha = 0.2f),
+                  contentColor = if (isRecording) Color.White else CryptCyan
+                ),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.testTag("record_voice_memo_button")
+              ) {
+                Icon(
+                  imageVector = if (isRecording) Icons.Default.Stop else Icons.Default.Mic,
+                  contentDescription = if (isRecording) "Stop Recording" else "Record Audio",
+                  modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(if (isRecording) "STOP" else "RECORD", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+              }
+            }
+
+            if (recordedAudio != null) {
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.End
+              ) {
+                TextButton(
+                  onClick = { recordedAudio = null }
+                ) {
+                  Text("Discard Audio Clip", fontSize = 10.sp, color = BurnRed)
+                }
+              }
+            }
+          }
+        }
 
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -676,31 +833,43 @@ fun InterviewDebriefDialog(
     confirmButton = {
       Button(
         onClick = {
-          if (interviewTranscript.isNotBlank()) {
+          val activeAudio = recordedAudio
+          if (activeAudio != null || interviewTranscript.isNotBlank()) {
             isAnalyzing = true
             errorMessage = null
             coroutineScope.launch {
               try {
-                // If requested, encrypt into vault with AES-256-GCM
-                val masterKey = securityState?.activeKey
+                val masterKey = securityState?.getActiveMasterKey()
                 if (encryptToVault && masterKey != null) {
-                  val payload = interviewTranscript.toByteArray(Charsets.UTF_8)
+                  val payload = activeAudio?.bytes ?: interviewTranscript.toByteArray(Charsets.UTF_8)
                   val memo = audioService.storeEncryptedMemo(
                     title = interviewTitle,
                     sourceCodename = selectedSource.codeName,
                     rawTextOrAudioData = payload,
-                    durationSeconds = 180,
+                    durationSeconds = activeAudio?.durationSeconds ?: 180,
                     masterKey = masterKey
                   )
                   vaultedMemoInfo = memo
                 }
 
-                // Analyze using Gemini 3.8 Flash
-                val result = audioService.analyzeInterview(
-                  memoTitle = interviewTitle,
-                  interviewTranscript = interviewTranscript,
-                  investigationContext = contextNotes
-                )
+                val result = if (activeAudio != null) {
+                  audioService.transcribeAndAnalyzeAudio(
+                    memoTitle = interviewTitle,
+                    audioBytes = activeAudio.bytes,
+                    mimeType = activeAudio.mimeType,
+                    investigationContext = contextNotes
+                  ).also { res ->
+                    if (res.verbatimTranscript.isNotBlank()) {
+                      interviewTranscript = res.verbatimTranscript
+                    }
+                  }
+                } else {
+                  audioService.analyzeInterview(
+                    memoTitle = interviewTitle,
+                    interviewTranscript = interviewTranscript,
+                    investigationContext = contextNotes
+                  )
+                }
                 analysisResult = result
               } catch (e: Exception) {
                 errorMessage = "Forensic analysis failed: ${e.message}"
@@ -710,18 +879,22 @@ fun InterviewDebriefDialog(
             }
           }
         },
-        enabled = !isAnalyzing && interviewTranscript.isNotBlank(),
+        enabled = !isAnalyzing && !isRecording && (recordedAudio != null || interviewTranscript.isNotBlank()),
         colors = ButtonDefaults.buttonColors(containerColor = CryptCyan, contentColor = Color(0xFF002229)),
         modifier = Modifier.testTag("run_interview_analysis_button")
       ) {
         if (isAnalyzing) {
           CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color(0xFF002229), strokeWidth = 2.dp)
           Spacer(modifier = Modifier.width(6.dp))
-          Text("ANALYZING...", fontSize = 11.sp)
+          Text(if (recordedAudio != null) "TRANSCRIBING..." else "ANALYZING...", fontSize = 11.sp)
         } else {
           Icon(Icons.Default.Psychology, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(modifier = Modifier.width(6.dp))
-          Text("ANALYZE WITH GEMINI", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+          Text(
+            if (recordedAudio != null) "TRANSCRIBE & ANALYZE" else "ANALYZE WITH GEMINI",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+          )
         }
       }
     },

@@ -27,12 +27,18 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Event
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import com.example.ai.FoiaAppealResult
+import com.example.ai.FoiaAppealService
+import kotlinx.coroutines.launch
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FloatingActionButton
@@ -49,6 +55,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -213,7 +220,7 @@ fun InvestigationScreen(
       when (subTab) {
         0 -> TimelineView(repository, activeCase?.id ?: "")
         1 -> FoiaTrackerView(repository, activeCase?.id ?: "")
-        2 -> EntityNetworkScreen()
+        2 -> EntityNetworkScreen(repository = repository, caseId = activeCase?.id ?: "case-offshore")
       }
     }
   }
@@ -365,6 +372,7 @@ fun FoiaTrackerView(
   val requests by repository.foiaRequests.collectAsState()
   val filteredRequests = requests.filter { it.caseId == caseId }
   var showAddDialog by remember { mutableStateOf(false) }
+  var appealingRequest by remember { mutableStateOf<FoiaRequest?>(null) }
 
   Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
@@ -477,28 +485,46 @@ fun FoiaTrackerView(
                 modifier = Modifier.weight(1f)
               )
 
-              IconButton(
-                onClick = {
-                  val letter = """
-                    FREEDOM OF INFORMATION ACT REQUEST
-                    To: ${req.agencyName} - FOIA Officer
-                    Subject: ${req.subject}
-                    Statutory Authority: ${req.statutoryBasis}
-
-                    Pursuant to FOIA, I hereby request copies of all records, correspondence, intake logs, and internal communications regarding the above subject.
-                    As a representative of the news media, I request a fee waiver as disclosure is in the public interest.
-                  """.trimIndent()
-
-                  val share = Intent().apply {
-                    action = Intent.ACTION_SEND
-                    putExtra(Intent.EXTRA_TEXT, letter)
-                    putExtra(Intent.EXTRA_SUBJECT, "FOIA Request: ${req.subject}")
-                    type = "text/plain"
-                  }
-                  context.startActivity(Intent.createChooser(share, "Export FOIA Letter"))
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                  onClick = { appealingRequest = req },
+                  colors = ButtonDefaults.buttonColors(
+                    containerColor = if (req.status == FoiaStatus.REDACTED_APPEAL) BurnRed.copy(alpha = 0.2f) else CryptCyan.copy(alpha = 0.15f),
+                    contentColor = if (req.status == FoiaStatus.REDACTED_APPEAL) BurnRed else CryptCyan
+                  ),
+                  shape = RoundedCornerShape(6.dp),
+                  modifier = Modifier.height(30.dp).testTag("appeal_button_${req.id}")
+                ) {
+                  Icon(Icons.Default.Gavel, contentDescription = null, modifier = Modifier.size(13.dp))
+                  Spacer(modifier = Modifier.width(4.dp))
+                  Text("APPEAL WITH GEMINI", fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 }
-              ) {
-                Icon(Icons.Default.Share, contentDescription = "Share", tint = CryptCyan, modifier = Modifier.size(18.dp))
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                IconButton(
+                  onClick = {
+                    val letter = """
+                      FREEDOM OF INFORMATION ACT REQUEST
+                      To: ${req.agencyName} - FOIA Officer
+                      Subject: ${req.subject}
+                      Statutory Authority: ${req.statutoryBasis}
+
+                      Pursuant to FOIA, I hereby request copies of all records, correspondence, intake logs, and internal communications regarding the above subject.
+                      As a representative of the news media, I request a fee waiver as disclosure is in the public interest.
+                    """.trimIndent()
+
+                    val share = Intent().apply {
+                      action = Intent.ACTION_SEND
+                      putExtra(Intent.EXTRA_TEXT, letter)
+                      putExtra(Intent.EXTRA_SUBJECT, "FOIA Request: ${req.subject}")
+                      type = "text/plain"
+                    }
+                    context.startActivity(Intent.createChooser(share, "Export FOIA Letter"))
+                  }
+                ) {
+                  Icon(Icons.Default.Share, contentDescription = "Share", tint = CryptCyan, modifier = Modifier.size(18.dp))
+                }
               }
             }
           }
@@ -522,6 +548,13 @@ fun FoiaTrackerView(
         Text("DRAFT FOIA", fontWeight = FontWeight.Bold, fontSize = 12.sp)
       }
     }
+  }
+
+  appealingRequest?.let { req ->
+    FoiaAppealDialog(
+      request = req,
+      onDismiss = { appealingRequest = null }
+    )
   }
 
   if (showAddDialog) {
@@ -679,6 +712,255 @@ fun AddFoiaDialog(
     },
     dismissButton = {
       TextButton(onClick = onDismiss) { Text("Cancel", color = NoirTextSecondary) }
+    },
+    containerColor = NoirSurface,
+    shape = RoundedCornerShape(16.dp)
+  )
+}
+
+@Composable
+fun FoiaAppealDialog(
+  request: FoiaRequest,
+  onDismiss: () -> Unit
+) {
+  val context = LocalContext.current
+  val coroutineScope = rememberCoroutineScope()
+  val appealService = remember { FoiaAppealService() }
+
+  var agencyName by remember { mutableStateOf(request.agencyName) }
+  var trackingNumber by remember { mutableStateOf(request.trackingNumber) }
+  var recordsSubject by remember { mutableStateOf(request.subject) }
+  var redactionContext by remember {
+    mutableStateOf(
+      request.notes.ifBlank {
+        "Agency issued blanket withholdings over vendor payment logs claiming commercial sensitivity without demonstrating distinct foreseeable harm."
+      }
+    )
+  }
+  var citedExemptions by remember {
+    mutableStateOf(
+      if (request.status == FoiaStatus.REDACTED_APPEAL) "5 U.S.C. § 552(b)(4), (b)(5)" else "5 U.S.C. § 552(b)(5), (b)(7)(C)"
+    )
+  }
+
+  var isGenerating by remember { mutableStateOf(false) }
+  var appealResult by remember { mutableStateOf<FoiaAppealResult?>(null) }
+  var errorMessage by remember { mutableStateOf<String?>(null) }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Default.Gavel, contentDescription = null, tint = InvestigativeGold)
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text = "FOIA STATUTORY APPEAL GENERATOR",
+          color = InvestigativeGold,
+          fontWeight = FontWeight.Bold,
+          fontSize = 14.sp
+        )
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+      ) {
+        Text(
+          text = "TRACKING: $trackingNumber • $agencyName",
+          fontFamily = FontFamily.Monospace,
+          fontSize = 11.sp,
+          color = CryptCyan,
+          fontWeight = FontWeight.Bold
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+          value = redactionContext,
+          onValueChange = { redactionContext = it },
+          label = { Text("Nature of Redaction / Withholding") },
+          modifier = Modifier.fillMaxWidth().height(90.dp).testTag("appeal_redaction_context_input")
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+          value = citedExemptions,
+          onValueChange = { citedExemptions = it },
+          label = { Text("Agency Cited Exemptions (e.g. b(4), b(5), b(7))") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth().testTag("appeal_exemptions_input")
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Statutory Standard Guidance Banner
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          colors = CardDefaults.cardColors(containerColor = NoirSurfaceElevated),
+          shape = RoundedCornerShape(8.dp),
+          border = androidx.compose.foundation.BorderStroke(1.dp, ShieldGreen.copy(alpha = 0.4f))
+        ) {
+          Column(modifier = Modifier.padding(10.dp)) {
+            Text(
+              text = "STATUTORY STANDARD INVOKED",
+              fontSize = 10.sp,
+              fontFamily = FontFamily.Monospace,
+              fontWeight = FontWeight.Bold,
+              color = ShieldGreen
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+              text = "• 5 U.S.C. § 552(a)(8)(A) Foreseeable Harm Standard (FOIA Improvement Act 2016)\n• Mandatory disclosure of reasonably segregable portions\n• Demand for itemized Vaughn Index justification",
+              fontSize = 10.sp,
+              color = NoirTextMuted,
+              lineHeight = 14.sp
+            )
+          }
+        }
+
+        errorMessage?.let { err ->
+          Spacer(modifier = Modifier.height(8.dp))
+          Text(text = err, color = BurnRed, fontSize = 11.sp)
+        }
+
+        appealResult?.let { res ->
+          Spacer(modifier = Modifier.height(12.dp))
+
+          // Cited Precedents
+          Text(
+            text = "CITED LEGAL PRECEDENTS",
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = InvestigativeGold
+          )
+          Spacer(modifier = Modifier.height(4.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            res.citedPrecedents.forEach { p ->
+              Box(
+                modifier = Modifier
+                  .clip(RoundedCornerShape(4.dp))
+                  .background(InvestigativeGold.copy(alpha = 0.15f))
+                  .padding(horizontal = 6.dp, vertical = 2.dp)
+              ) {
+                Text(text = p, color = InvestigativeGold, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(10.dp))
+
+          // Statutory Grounds
+          Text(
+            text = "STATUTORY GROUNDS FOR DISCLOSURE",
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = CryptCyan
+          )
+          Spacer(modifier = Modifier.height(4.dp))
+          res.statutoryGrounds.forEach { g ->
+            Text("• $g", fontSize = 11.sp, color = NoirTextPrimary, modifier = Modifier.padding(vertical = 1.dp))
+          }
+
+          Spacer(modifier = Modifier.height(10.dp))
+
+          // Generated Appeal Letter Text Box
+          Text(
+            text = "ADMINISTRATIVE APPEAL LETTER",
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = NoirTextSecondary
+          )
+          Spacer(modifier = Modifier.height(4.dp))
+
+          Box(
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(200.dp)
+              .clip(RoundedCornerShape(8.dp))
+              .background(CipherMonospaceBg)
+              .border(1.dp, NoirBorder, RoundedCornerShape(8.dp))
+              .padding(10.dp)
+              .verticalScroll(rememberScrollState())
+          ) {
+            Text(
+              text = res.appealLetterText,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 10.sp,
+              color = NoirTextPrimary,
+              lineHeight = 15.sp
+            )
+          }
+
+          Spacer(modifier = Modifier.height(10.dp))
+
+          Button(
+            onClick = {
+              val shareIntent = Intent().apply {
+                action = Intent.ACTION_SEND
+                putExtra(Intent.EXTRA_TEXT, res.appealLetterText)
+                putExtra(Intent.EXTRA_SUBJECT, "Administrative Appeal: FOIA Docket ${res.trackingNumber}")
+                type = "text/plain"
+              }
+              context.startActivity(Intent.createChooser(shareIntent, "Transmit Formal Appeal"))
+            },
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = NoirSurfaceElevated, contentColor = CryptCyan)
+          ) {
+            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("TRANSMIT / SHARE APPEAL LETTER", fontSize = 11.sp)
+          }
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = {
+          isGenerating = true
+          errorMessage = null
+          coroutineScope.launch {
+            try {
+              val res = appealService.analyzeRedactionsAndGenerateAppeal(
+                agencyName = agencyName,
+                trackingNumber = trackingNumber,
+                recordsSubject = recordsSubject,
+                redactionContext = redactionContext,
+                citedExemptions = citedExemptions
+              )
+              appealResult = res
+            } catch (e: Exception) {
+              errorMessage = "Appellate drafting failed: ${e.message}"
+            } finally {
+              isGenerating = false
+            }
+          }
+        },
+        enabled = !isGenerating,
+        colors = ButtonDefaults.buttonColors(containerColor = InvestigativeGold, contentColor = Color(0xFF261900)),
+        modifier = Modifier.testTag("generate_appeal_submit_button")
+      ) {
+        if (isGenerating) {
+          CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color(0xFF261900), strokeWidth = 2.dp)
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("ANALYZING EXEMPTIONS...", fontSize = 11.sp)
+        } else {
+          Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("GENERATE APPEAL (GEMINI)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        }
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text("Close", color = NoirTextSecondary) }
     },
     containerColor = NoirSurface,
     shape = RoundedCornerShape(16.dp)

@@ -104,4 +104,74 @@ class ExampleUnitTest {
     assertEquals(plainNote.tags, restoredNote.tags)
     assertTrue(restoredNote.sha256Checksum.isNotBlank())
   }
+
+  @Test
+  fun testVaultSqlEncryptionTransformerAllCoreTables() {
+    val masterKey = CryptoEngine.deriveMasterKey("VaultSqlMaster2026!".toCharArray(), CryptoEngine.generateSalt(16))
+
+    val probe = com.example.data.InvestigationCase(
+      id = "case-sql-01",
+      title = "Harbor Procurement Kickbacks",
+      slug = "PROBE-2026-SQL",
+      summary = "BVI shell transfer routed via Zurich correspondent account.",
+      beat = "Financial Crimes",
+      sensitivity = com.example.data.SensitivityLevel.TOP_SECRET,
+      status = com.example.data.CaseStatus.SOURCE_VETTING,
+      lastUpdated = 1700000000000L
+    )
+    val caseEntity = com.example.data.sql.VaultSqlEncryptionTransformer.toEntity(probe, masterKey)
+    assertNotEquals(probe.title, caseEntity.title)
+    assertNotEquals(probe.summary, caseEntity.summary)
+    assertEquals(probe, com.example.data.sql.VaultSqlEncryptionTransformer.toModel(caseEntity, masterKey))
+
+    val source = com.example.data.WhistleblowerSource(
+      id = "src-sql-01",
+      codeName = "Deep Osprey",
+      organization = "Maritime Registrar",
+      clearanceLevel = com.example.data.SensitivityLevel.TOP_SECRET,
+      contactProtocol = "Tor Onion v3",
+      pgpKeyFingerprint = "9B:4C:E2:81",
+      pgpPublicKey = "-----BEGIN PUBLIC KEY-----\nTEST",
+      verificationScore = 5,
+      notes = "Verified registry insider.",
+      lastContactDate = "2026-11-19"
+    )
+    val srcEntity = com.example.data.sql.VaultSqlEncryptionTransformer.toEntity(source, masterKey)
+    assertNotEquals(source.codeName, srcEntity.codeName)
+    assertNotEquals(source.organization, srcEntity.organization)
+    assertEquals(source, com.example.data.sql.VaultSqlEncryptionTransformer.toModel(srcEntity, masterKey))
+  }
+
+  @Test
+  fun testVaultSqlEncryptionTransformerNetworkGraph() {
+    val masterKey = CryptoEngine.deriveMasterKey("GraphSqlMaster2026!".toCharArray(), CryptoEngine.generateSalt(16))
+
+    val node = com.example.data.NetworkEntity(
+      id = "ent-sql-01",
+      caseId = "case-sql-01",
+      name = "BVI Shell Holding #77",
+      type = com.example.data.EntityNodeType.SHELL_COMPANY,
+      jurisdiction = "British Virgin Islands",
+      notes = "Sole beneficiary masked behind Cypriot nominee trust."
+    )
+    val nodeEntity = com.example.data.sql.VaultSqlEncryptionTransformer.toEntity(node, masterKey)
+    assertNotEquals(node.name, nodeEntity.name)
+    assertNotEquals(node.jurisdiction, nodeEntity.jurisdiction)
+    assertNotEquals(node.notes, nodeEntity.notes)
+    assertEquals(node, com.example.data.sql.VaultSqlEncryptionTransformer.toModel(nodeEntity, masterKey))
+
+    val relation = com.example.data.EntityRelation(
+      id = "rel-sql-01",
+      caseId = "case-sql-01",
+      fromId = "ent-sql-01",
+      toId = "ent-sql-02",
+      relationType = "Offshore Wire Kickback",
+      transactionAmount = "$2,450,000"
+    )
+    val relEntity = com.example.data.sql.VaultSqlEncryptionTransformer.toEntity(relation, masterKey)
+    assertNotEquals(relation.relationType, relEntity.relationType)
+    assertNotEquals(relation.transactionAmount, relEntity.transactionAmount)
+    assertEquals(relation, com.example.data.sql.VaultSqlEncryptionTransformer.toModel(relEntity, masterKey))
+  }
 }
+

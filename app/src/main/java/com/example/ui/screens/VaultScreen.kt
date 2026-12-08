@@ -78,18 +78,39 @@ import com.example.ui.theme.NoirBorder
 import com.example.ui.theme.NoirSurface
 import com.example.ui.theme.NoirSurfaceElevated
 import com.example.ui.theme.NoirTextMuted
+import com.example.ui.theme.NoirTextPrimary
+import com.example.ui.theme.NoirTextSecondary
+import com.example.ui.theme.ShieldGreen
 import android.app.Activity
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
-import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import com.example.auth.AuthManager
+import com.example.data.cloud.VaultCloudBackupRepository
+import com.example.data.notes.ResearchNotesSyncRepository
+import com.example.data.sql.SqlVaultMetrics
 import com.example.media.MetadataSanitizer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun VaultScreen(
@@ -101,12 +122,20 @@ fun VaultScreen(
   val cases by repository.cases.collectAsState()
   var searchQuery by remember { mutableStateOf("") }
   var selectedTab by remember { mutableStateOf(0) } // 0: All, 1: Top Secret, 2: Secret, 3: Confidential
+  var showAddDialog by remember { mutableStateOf(false) }
+  var showSqlInspector by remember { mutableStateOf(false) }
+  var inspectingDoc by remember { mutableStateOf<VaultDocument?>(null) }
   val context = LocalContext.current
   val coroutineScope = rememberCoroutineScope()
   val authManager = remember { AuthManager(context) }
+  val cloudBackupRepo = remember { VaultCloudBackupRepository(context) }
+  val notesSyncRepo = remember { ResearchNotesSyncRepository.create(context) }
   val currentUser by authManager.currentUser.collectAsState()
-  val isSyncing by authManager.isSyncing.collectAsState()
+  val isAuthLoading by authManager.isSyncing.collectAsState()
+  val authError by authManager.authError.collectAsState()
+  var isCloudSyncing by remember { mutableStateOf(false) }
   var sanitizerStatus by remember { mutableStateOf<String?>(null) }
+  var isStatusError by remember { mutableStateOf(false) }
 
   val photoPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
@@ -123,18 +152,112 @@ fun VaultScreen(
                 storageManager = repository.storageManager,
                 masterKey = masterKey
               )
-              repository.addDocument(
+              repository.addPreEncryptedDocument(
                 caseId = cases.firstOrNull()?.id ?: "case-general",
                 title = "Zero-Trace Sanitized Photo",
                 fileName = sanitized.sanitizedFileName,
-                plainContent = "[ZERO-TRACE SANITIZED EVIDENCE]\nEXIF & GPS Stripped: ${sanitized.strippedMetadataFields.joinToString(", ")}\nSHA-256: ${sanitized.sha256Checksum}",
+                encryptedFileName = sanitized.encryptedFileName,
+                mimeType = "image/jpeg",
+                fileSize = sanitized.fileSizeBytes,
+                sha256Checksum = sanitized.sha256Checksum,
                 classification = SensitivityLevel.TOP_SECRET,
-                notes = "Imported via Zero-Permission Photo Picker. All device and camera fingerprints purged.",
+                notes = "EXIF & GPS Stripped: ${sanitized.strippedMetadataFields.joinToString(", ")}. Imported via Zero-Permission Photo Picker.",
                 masterKey = masterKey
               )
               sanitizerStatus = "Photo sanitized & encrypted: EXIF & GPS purged."
+              isStatusError = false
             } catch (e: Exception) {
               sanitizerStatus = "Import failed: ${e.message}"
+              isStatusError = true
+            }
+          }
+        }
+      }
+    }
+  )
+
+  val documentPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+    onResult = { uri: Uri? ->
+      if (uri != null) {
+        val masterKey = securityState.getActiveMasterKey()
+        if (masterKey != null) {
+          coroutineScope.launch {
+            try {
+              val (displayName, mimeType) = withContext(Dispatchers.IO) {
+                var queriedName = "imported_evidence.bin"
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                  val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                  if (idx >= 0 && cursor.moveToFirst()) {
+                    queriedName = cursor.getString(idx) ?: queriedName
+                  }
+                }
+                val resolvedMime = context.contentResolver.getType(uri) ?: when {
+                  queriedName.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
+                  queriedName.endsWith(".json", ignoreCase = true) -> "application/json"
+                  queriedName.endsWith(".csv", ignoreCase = true) -> "text/csv"
+                  queriedName.endsWith(".txt", ignoreCase = true) -> "text/plain"
+                  queriedName.endsWith(".jpg", ignoreCase = true) || queriedName.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
+                  queriedName.endsWith(".png", ignoreCase = true) -> "image/png"
+                  else -> "application/octet-stream"
+                }
+                queriedName to resolvedMime
+              }
+
+              if (mimeType.startsWith("image/")) {
+                val sanitized = MetadataSanitizer.sanitizeAndEncryptImage(
+                  context = context,
+                  imageUri = uri,
+                  suggestedTitle = displayName,
+                  storageManager = repository.storageManager,
+                  masterKey = masterKey
+                )
+                repository.addPreEncryptedDocument(
+                  caseId = cases.firstOrNull()?.id ?: "case-general",
+                  title = displayName.substringBeforeLast('.').ifBlank { "Imported Image" },
+                  fileName = sanitized.sanitizedFileName,
+                  encryptedFileName = sanitized.encryptedFileName,
+                  mimeType = "image/jpeg",
+                  fileSize = sanitized.fileSizeBytes,
+                  sha256Checksum = sanitized.sha256Checksum,
+                  classification = SensitivityLevel.SECRET,
+                  notes = "EXIF & GPS Stripped: ${sanitized.strippedMetadataFields.joinToString(", ")}.",
+                  masterKey = masterKey
+                )
+                sanitizerStatus = "Imported & sanitized image '$displayName'."
+                isStatusError = false
+              } else {
+                val maxImportBytes = 25 * 1024 * 1024
+                val (encFile, encSize, checksum) = withContext(Dispatchers.IO) {
+                  val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalArgumentException("Unable to read selected document.")
+                  try {
+                    require(rawBytes.size <= maxImportBytes) {
+                      "File exceeds 25 MB in-memory AES-GCM limit."
+                    }
+                    repository.storageManager.storeEncryptedData(rawBytes, masterKey)
+                  } finally {
+                    rawBytes.fill(0)
+                  }
+                }
+                repository.addPreEncryptedDocument(
+                  caseId = cases.firstOrNull()?.id ?: "case-general",
+                  title = displayName.substringBeforeLast('.').ifBlank { displayName },
+                  fileName = displayName,
+                  encryptedFileName = encFile,
+                  mimeType = mimeType,
+                  fileSize = encSize,
+                  sha256Checksum = checksum,
+                  classification = SensitivityLevel.TOP_SECRET,
+                  notes = "Imported via zero-permission Android document picker ($mimeType). Encrypted at rest with AES-256-GCM.",
+                  masterKey = masterKey
+                )
+                sanitizerStatus = "Encrypted '$displayName' into vault ($encSize bytes)."
+                isStatusError = false
+              }
+            } catch (e: Exception) {
+              sanitizerStatus = "File import failed: ${e.message}"
+              isStatusError = true
             }
           }
         }
@@ -197,14 +320,20 @@ fun VaultScreen(
             }
           }
 
-          Box(
+          Row(
             modifier = Modifier
               .clip(RoundedCornerShape(6.dp))
               .background(NoirSurfaceElevated)
-              .padding(horizontal = 8.dp, vertical = 4.dp)
+              .border(1.dp, CryptCyan.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+              .clickable { showSqlInspector = true }
+              .padding(horizontal = 8.dp, vertical = 5.dp)
+              .testTag("sql_vault_inspector_button"),
+            verticalAlignment = Alignment.CenterVertically
           ) {
+            Icon(Icons.Default.Storage, contentDescription = "SQL Vault Schema", tint = CryptCyan, modifier = Modifier.size(13.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
-              text = "ZERO-LEAK",
+              text = "SQL VAULT",
               color = CryptCyan,
               fontFamily = FontFamily.Monospace,
               fontSize = 10.sp,
@@ -258,22 +387,117 @@ fun VaultScreen(
           }
 
           Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(
-              onClick = {
-                if (currentUser == null) {
-                  authManager.signInWithGoogle(context as Activity, coroutineScope)
-                } else {
-                  sanitizerStatus = "Encrypted blobs synced with Firestore backend."
-                }
-              },
-              modifier = Modifier.testTag("google_sync_button")
-            ) {
-              Text(
-                text = if (currentUser == null) "Google Sign-In" else "Sync",
+            if (isAuthLoading || isCloudSyncing) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(16.dp).padding(end = 4.dp),
                 color = CryptCyan,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
+                strokeWidth = 2.dp
               )
+            }
+            if (currentUser == null) {
+              TextButton(
+                onClick = {
+                  authManager.signInWithGoogle(context as Activity, coroutineScope) {
+                    sanitizerStatus = "Google account connected. Tap Sync to back up encrypted blobs."
+                    isStatusError = false
+                  }
+                },
+                enabled = !isAuthLoading,
+                modifier = Modifier.testTag("google_sync_button")
+              ) {
+                Text(
+                  text = "Google Sign-In",
+                  color = CryptCyan,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold
+                )
+              }
+            } else {
+              TextButton(
+                onClick = {
+                  val masterKey = securityState.getActiveMasterKey()
+                  val uid = currentUser?.uid
+                  if (masterKey != null && !uid.isNullOrBlank()) {
+                    coroutineScope.launch {
+                      isCloudSyncing = true
+                      val vaultRes = cloudBackupRepo.syncVaultToCloud(repository, masterKey)
+                      val notesRes = notesSyncRepo.syncPendingAndPullFromCloud("probe-offshore", uid)
+                      isCloudSyncing = false
+                      if (vaultRes.isSuccess && notesRes.isSuccess) {
+                        val uploaded = vaultRes.getOrNull()?.uploadedRecords ?: 0
+                        val nSummary = notesRes.getOrNull()
+                        sanitizerStatus = "Synced $uploaded encrypted vault blobs & ${nSummary?.uploadedCount ?: 0} notes to Firestore."
+                        isStatusError = false
+                      } else {
+                        val err = vaultRes.exceptionOrNull()?.localizedMessage
+                          ?: notesRes.exceptionOrNull()?.localizedMessage
+                          ?: "Cloud sync failed"
+                        sanitizerStatus = "Sync error: $err"
+                        isStatusError = true
+                      }
+                    }
+                  }
+                },
+                enabled = !isCloudSyncing,
+                modifier = Modifier.testTag("google_sync_button")
+              ) {
+                Text(
+                  text = "Sync",
+                  color = CryptCyan,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold
+                )
+              }
+
+              IconButton(
+                onClick = {
+                  val masterKey = securityState.getActiveMasterKey()
+                  val uid = currentUser?.uid
+                  if (masterKey != null && !uid.isNullOrBlank()) {
+                    coroutineScope.launch {
+                      isCloudSyncing = true
+                      val vaultRes = cloudBackupRepo.restoreVaultFromCloud(repository, masterKey)
+                      val notesRes = notesSyncRepo.syncPendingAndPullFromCloud("probe-offshore", uid)
+                      isCloudSyncing = false
+                      if (vaultRes.isSuccess) {
+                        val res = vaultRes.getOrNull()
+                        val pulledNotes = notesRes.getOrNull()?.pulledCount ?: 0
+                        sanitizerStatus = "Restored ${res?.restoredRecords ?: 0} vault records & $pulledNotes notes (${res?.skippedRecords ?: 0} skipped)."
+                        isStatusError = false
+                      } else {
+                        sanitizerStatus = "Restore failed: ${vaultRes.exceptionOrNull()?.localizedMessage ?: "Unknown error"}"
+                        isStatusError = true
+                      }
+                    }
+                  }
+                },
+                enabled = !isCloudSyncing,
+                modifier = Modifier.size(34.dp).testTag("cloud_restore_button")
+              ) {
+                Icon(
+                  Icons.Default.CloudDownload,
+                  contentDescription = "Restore Encrypted Vault from Cloud",
+                  tint = ShieldGreen,
+                  modifier = Modifier.size(18.dp)
+                )
+              }
+
+              IconButton(
+                onClick = {
+                  authManager.signOut(coroutineScope) {
+                    sanitizerStatus = "Signed out of cloud backup."
+                    isStatusError = false
+                  }
+                },
+                modifier = Modifier.size(32.dp).testTag("google_signout_button")
+              ) {
+                Icon(
+                  Icons.AutoMirrored.Filled.Logout,
+                  contentDescription = "Sign out",
+                  tint = NoirTextMuted,
+                  modifier = Modifier.size(16.dp)
+                )
+              }
             }
 
             IconButton(
@@ -282,7 +506,7 @@ fun VaultScreen(
                   PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
               },
-              modifier = Modifier.size(34.dp).testTag("zero_trace_photo_button")
+              modifier = Modifier.testTag("zero_trace_photo_button")
             ) {
               Icon(
                 Icons.Default.AddPhotoAlternate,
@@ -291,15 +515,30 @@ fun VaultScreen(
                 modifier = Modifier.size(18.dp)
               )
             }
+
+            IconButton(
+              onClick = {
+                documentPickerLauncher.launch(arrayOf("text/*", "application/pdf", "application/json", "image/*"))
+              },
+              modifier = Modifier.testTag("import_document_file_button")
+            ) {
+              Icon(
+                Icons.Default.AttachFile,
+                contentDescription = "Import Document File",
+                tint = CryptCyan,
+                modifier = Modifier.size(18.dp)
+              )
+            }
           }
         }
       }
 
-      if (sanitizerStatus != null) {
+      val statusMsg = sanitizerStatus ?: authError
+      if (statusMsg != null) {
         Text(
-          text = sanitizerStatus!!,
+          text = statusMsg,
           fontSize = 11.sp,
-          color = ShieldGreen,
+          color = if (isStatusError || (sanitizerStatus == null && authError != null)) BurnRed else ShieldGreen,
           fontFamily = FontFamily.Monospace,
           modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp)
         )
@@ -447,6 +686,14 @@ fun VaultScreen(
       }
     )
   }
+
+  // Encrypted SQLite Schema & Metrics Inspector
+  if (showSqlInspector) {
+    SqlVaultInspectorDialog(
+      repository = repository,
+      onDismiss = { showSqlInspector = false }
+    )
+  }
 }
 
 @Composable
@@ -554,6 +801,17 @@ fun DocumentCard(
   }
 }
 
+private sealed interface DecryptedPreviewState {
+  data class TextPreview(val text: String) : DecryptedPreviewState
+  data class ImagePreview(val bitmap: ImageBitmap) : DecryptedPreviewState
+  data class BinaryVerifiedPreview(
+    val mimeType: String,
+    val decryptedBytesCount: Int,
+    val checksumVerified: Boolean
+  ) : DecryptedPreviewState
+  data class ErrorPreview(val message: String) : DecryptedPreviewState
+}
+
 @Composable
 fun InspectDocumentDialog(
   doc: VaultDocument,
@@ -564,15 +822,59 @@ fun InspectDocumentDialog(
 ) {
   val context = LocalContext.current
   val masterKey = securityState.getActiveMasterKey()
-  val decryptedContent = remember(doc) {
-    if (masterKey != null) {
-      try {
-        repository.storageManager.readDecryptedText(doc.encryptedFileName, masterKey)
-      } catch (e: Exception) {
-        "[DECRYPTION ERROR: Cryptographic MAC failed or key missing]"
-      }
+  val isImage = doc.mimeType.startsWith("image/")
+  val isTextReadable = doc.mimeType.startsWith("text/") || doc.mimeType == "application/json"
+
+  val previewState: DecryptedPreviewState = remember(doc, masterKey) {
+    if (masterKey == null) {
+      DecryptedPreviewState.ErrorPreview("[VAULT LOCKED: Master key not present in memory]")
     } else {
-      "[VAULT LOCKED: Master key not present in memory]"
+      try {
+        when {
+          isImage -> {
+            val rawBytes = repository.storageManager.readDecryptedData(doc.encryptedFileName, masterKey)
+            try {
+              val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                ?: return@remember DecryptedPreviewState.ErrorPreview(
+                  "[DECODE ERROR: Decrypted bytes could not be decoded as an image. Legacy metadata note stored instead.]"
+                )
+              DecryptedPreviewState.ImagePreview(decoded.asImageBitmap())
+            } finally {
+              rawBytes.fill(0)
+            }
+          }
+          isTextReadable -> {
+            val text = repository.storageManager.readDecryptedText(doc.encryptedFileName, masterKey)
+            DecryptedPreviewState.TextPreview(text)
+          }
+          else -> {
+            val rawBytes = repository.storageManager.readDecryptedData(doc.encryptedFileName, masterKey)
+            try {
+              val actualSha = CryptoEngine.computeSha256(rawBytes)
+              DecryptedPreviewState.BinaryVerifiedPreview(
+                mimeType = doc.mimeType,
+                decryptedBytesCount = rawBytes.size,
+                checksumVerified = actualSha == doc.sha256Checksum
+              )
+            } finally {
+              rawBytes.fill(0)
+            }
+          }
+        }
+      } catch (e: Exception) {
+        DecryptedPreviewState.ErrorPreview("[DECRYPTION ERROR: Cryptographic MAC failed or key missing]")
+      }
+    }
+  }
+
+  val shareableText = remember(previewState, doc) {
+    when (previewState) {
+      is DecryptedPreviewState.TextPreview -> previewState.text
+      is DecryptedPreviewState.ImagePreview ->
+        "VERITAS VERIFIED IMAGE RECORD\nTitle: ${doc.title}\nSanitized File: ${doc.fileName}\nSHA-256: ${doc.sha256Checksum}\nNotes: ${doc.notes}"
+      is DecryptedPreviewState.BinaryVerifiedPreview ->
+        "VERITAS CHAIN-OF-CUSTODY RECORD\nTitle: ${doc.title}\nFile: ${doc.fileName} (${previewState.mimeType})\nPlaintext Size: ${previewState.decryptedBytesCount} bytes\nChecksum Match: ${previewState.checksumVerified}\nSHA-256: ${doc.sha256Checksum}"
+      is DecryptedPreviewState.ErrorPreview -> previewState.message
     }
   }
 
@@ -620,7 +922,11 @@ fun InspectDocumentDialog(
         Spacer(modifier = Modifier.height(12.dp))
 
         Text(
-          text = "DECRYPTED EVIDENCE PREVIEW (IN-MEMORY):",
+          text = when (previewState) {
+            is DecryptedPreviewState.ImagePreview -> "DECRYPTED PHOTO PREVIEW (IN-MEMORY, EXIF STRIPPED):"
+            is DecryptedPreviewState.BinaryVerifiedPreview -> "BINARY EVIDENCE INTEGRITY VERIFICATION:"
+            else -> "DECRYPTED EVIDENCE PREVIEW (IN-MEMORY):"
+          },
           fontSize = 10.sp,
           fontWeight = FontWeight.Bold,
           color = ShieldGreen,
@@ -632,42 +938,104 @@ fun InspectDocumentDialog(
         Box(
           modifier = Modifier
             .fillMaxWidth()
-            .height(200.dp)
+            .heightIn(min = 120.dp, max = 230.dp)
             .background(CipherMonospaceBg, RoundedCornerShape(8.dp))
             .border(1.dp, NoirBorder, RoundedCornerShape(8.dp))
             .padding(10.dp)
         ) {
-          androidx.compose.foundation.rememberScrollState().let { scrollState ->
-            Text(
-              text = decryptedContent,
-              fontFamily = FontFamily.Monospace,
-              fontSize = 11.sp,
-              color = NoirTextPrimary,
-              lineHeight = 16.sp,
-              modifier = Modifier.verticalScroll(scrollState)
-            )
+          when (previewState) {
+            is DecryptedPreviewState.ImagePreview -> {
+              Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Image(
+                  bitmap = previewState.bitmap,
+                  contentDescription = "Decrypted photo preview: ${doc.title}",
+                  contentScale = ContentScale.Fit,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 175.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .testTag("decrypted_image_preview")
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                  text = doc.notes,
+                  fontFamily = FontFamily.Monospace,
+                  fontSize = 10.sp,
+                  color = ShieldGreen,
+                  lineHeight = 14.sp
+                )
+              }
+            }
+            is DecryptedPreviewState.BinaryVerifiedPreview -> {
+              Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                Text(
+                  text = if (previewState.checksumVerified) {
+                    "STATUS: AES-256-GCM MAC & SHA-256 VERIFIED"
+                  } else {
+                    "STATUS: CHECKSUM MISMATCH DETECTED"
+                  },
+                  fontFamily = FontFamily.Monospace,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = if (previewState.checksumVerified) ShieldGreen else BurnRed
+                )
+                Text(
+                  text = "MIME Type: ${previewState.mimeType}\nFile Name: ${doc.fileName}\nDecrypted Payload: ${previewState.decryptedBytesCount} bytes\nEncrypted Blob: ${doc.encryptedFileName}",
+                  fontFamily = FontFamily.Monospace,
+                  fontSize = 11.sp,
+                  color = NoirTextPrimary,
+                  lineHeight = 16.sp
+                )
+                Text(
+                  text = doc.notes,
+                  fontSize = 11.sp,
+                  color = NoirTextSecondary,
+                  lineHeight = 15.sp
+                )
+              }
+            }
+            is DecryptedPreviewState.TextPreview -> {
+              Text(
+                text = previewState.text,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = NoirTextPrimary,
+                lineHeight = 16.sp,
+                modifier = Modifier.verticalScroll(rememberScrollState())
+              )
+            }
+            is DecryptedPreviewState.ErrorPreview -> {
+              Text(
+                text = previewState.message,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = BurnRed,
+                lineHeight = 16.sp
+              )
+            }
           }
         }
       }
     },
     confirmButton = {
       Row {
-        // Share Decrypted Intent
         IconButton(
           onClick = {
             val sendIntent = Intent().apply {
               action = Intent.ACTION_SEND
-              putExtra(Intent.EXTRA_TEXT, decryptedContent)
+              putExtra(Intent.EXTRA_TEXT, shareableText)
               putExtra(Intent.EXTRA_SUBJECT, "VERITAS DECLASSIFIED: ${doc.title}")
               type = "text/plain"
             }
-            context.startActivity(Intent.createChooser(sendIntent, "Export Decrypted Evidence"))
+            context.startActivity(Intent.createChooser(sendIntent, "Export Evidence Record"))
           }
         ) {
           Icon(Icons.Default.Share, contentDescription = "Share", tint = CryptCyan)
         }
 
-        // Shred File Button
         IconButton(onClick = onShred) {
           Icon(Icons.Default.DeleteForever, contentDescription = "Shred", tint = BurnRed)
         }
@@ -797,3 +1165,146 @@ fun AddDocumentDialog(
     shape = RoundedCornerShape(16.dp)
   )
 }
+
+@Composable
+fun SqlVaultInspectorDialog(
+  repository: VeritasRepository,
+  onDismiss: () -> Unit
+) {
+  val context = LocalContext.current
+  val clipboard = LocalClipboardManager.current
+  var metrics by remember { mutableStateOf<SqlVaultMetrics?>(null) }
+  var schemaDdl by remember { mutableStateOf("") }
+  var copied by remember { mutableStateOf(false) }
+
+  LaunchedEffect(Unit) {
+    metrics = repository.getSqlMetrics()
+    schemaDdl = repository.loadSqlSchemaDdl()
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Default.Storage, contentDescription = null, tint = CryptCyan)
+        Spacer(modifier = Modifier.width(8.dp))
+        Text("ENCRYPTED SQLITE VAULT", color = CryptCyan, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+      ) {
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          colors = CardDefaults.cardColors(containerColor = NoirSurfaceElevated),
+          shape = RoundedCornerShape(8.dp),
+          border = androidx.compose.foundation.BorderStroke(1.dp, ShieldGreen.copy(alpha = 0.4f))
+        ) {
+          Column(modifier = Modifier.padding(10.dp)) {
+            Text(
+              text = "ENGINE: ROOM SQLITE • AES-256-GCM AT REST",
+              fontSize = 10.sp,
+              fontFamily = FontFamily.Monospace,
+              fontWeight = FontWeight.Bold,
+              color = ShieldGreen
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            val m = metrics
+            if (m != null) {
+              Text(
+                text = """
+                  investigation_cases    : ${m.casesCount} rows
+                  vault_documents        : ${m.documentsCount} rows
+                  whistleblower_sources  : ${m.sourcesCount} rows
+                  encrypted_dispatches   : ${m.dispatchesCount} rows
+                  foia_requests          : ${m.foiaCount} rows
+                  timeline_events        : ${m.timelineCount} rows
+                  pre_publication_audits : ${m.auditsCount} rows
+                  network_entities       : ${m.entitiesCount} rows
+                  entity_relations       : ${m.relationsCount} rows
+                  TOTAL ENCRYPTED ROWS   : ${m.totalRows}
+                """.trimIndent(),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                color = NoirTextPrimary,
+                lineHeight = 15.sp
+              )
+            } else {
+              Text("Querying encrypted tables...", fontSize = 11.sp, color = NoirTextMuted)
+            }
+          }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text(
+          text = "SQL DDL SCHEMA (veritas_vault_schema.sql)",
+          fontSize = 10.sp,
+          fontFamily = FontFamily.Monospace,
+          fontWeight = FontWeight.Bold,
+          color = InvestigativeGold
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(210.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(CipherMonospaceBg)
+            .border(1.dp, NoirBorder, RoundedCornerShape(8.dp))
+            .padding(10.dp)
+            .verticalScroll(rememberScrollState())
+        ) {
+          Text(
+            text = schemaDdl.ifBlank { "Loading DDL..." },
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            color = NoirTextSecondary,
+            lineHeight = 13.sp
+          )
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = {
+          clipboard.setText(AnnotatedString(schemaDdl))
+          copied = true
+        },
+        colors = ButtonDefaults.buttonColors(containerColor = CryptCyan, contentColor = Color(0xFF002229)),
+        modifier = Modifier.testTag("copy_sql_schema_button")
+      ) {
+        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(if (copied) "SQL COPIED" else "COPY SQL DDL", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+      }
+    },
+    dismissButton = {
+      Row {
+        TextButton(
+          onClick = {
+            val share = Intent().apply {
+              action = Intent.ACTION_SEND
+              putExtra(Intent.EXTRA_TEXT, schemaDdl)
+              putExtra(Intent.EXTRA_SUBJECT, "veritas_vault_schema.sql")
+              type = "text/plain"
+            }
+            context.startActivity(Intent.createChooser(share, "Export SQL Schema"))
+          }
+        ) {
+          Text("Export", color = InvestigativeGold, fontSize = 12.sp)
+        }
+        TextButton(onClick = onDismiss) {
+          Text("Close", color = NoirTextSecondary, fontSize = 12.sp)
+        }
+      }
+    },
+    containerColor = NoirSurface,
+    shape = RoundedCornerShape(16.dp)
+  )
+}
+
